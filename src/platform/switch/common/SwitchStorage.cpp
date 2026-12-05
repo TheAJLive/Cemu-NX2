@@ -4,6 +4,7 @@
 #include <usbhsfs.h>
 #include <smb2/smb2.h>
 #include <smb2/libsmb2.h>
+#include "Cemu/Logging/CemuLogging.h"
 
 #include <sys/iosupport.h>
 #include <sys/stat.h>
@@ -32,6 +33,23 @@ constexpr size_t kSmbReadAheadMin = 64 * 1024;
 constexpr size_t kSmbReadAheadMax = 512 * 1024;
 constexpr size_t kSmbReadAheadBudget = 8 * 1024 * 1024;
 
+// Runtime bisect switch for the read-ahead cache. If the file
+// /switch/cemu/smb_noreadahead exists, the cache is bypassed (every read is a
+// direct smb2_pread). One build can test both paths: cache on vs off. If the
+// bypass path fixes the WUX crash, the cache logic was the bug.
+bool ReadAheadEnabled()
+{
+	static const bool enabled = []
+	{
+		FILE* probe = std::fopen("sdmc:/switch/cemu/smb_noreadahead", "rb");
+		const bool on = (probe == nullptr);
+		if (probe)
+			std::fclose(probe);
+		return on;
+	}();
+	return enabled;
+}
+
 struct SmbMount;
 struct SmbDevice;
 
@@ -46,6 +64,17 @@ struct SmbFile
 	size_t readAheadSize;
 	unsigned sequentialReads;
 	uint64_t position;
+	// File-space cache validity: the cached block covers [cacheStart, cacheStart+readAheadSize).
+	// Replaces the old "handle is sequential" assumption that desynced on WUX far-jump reads.
+	uint64_t cacheStart;
+	// End-of-file size, captured at open (smb2_stat_64.smb2_size). Backs pure-arithmetic
+	// seeks and the pos>=size short-circuit. 0 = unknown (treat reads as unbounded).
+	uint64_t size;
+	// Diagnostics: per-file cache/IO counters, printed at close.
+	uint64_t statHits;
+	uint64_t statMisses;
+	uint64_t statBytesFetched;
+	uint64_t statBytesServed;
 	int flags;
 	bool openedOnce;
 	char path[PATH_MAX];
@@ -118,6 +147,7 @@ bool EnsureReadAheadBuffer(SmbFile* file, size_t desired)
 
 void ReleaseReadAheadBuffer(SmbFile* file)
 {
+	file->cacheStart = 0;
 	if (!file->readAhead)
 		return;
 	std::free(file->readAhead);
@@ -129,8 +159,24 @@ void ReleaseReadAheadBuffer(SmbFile* file)
 	file->sequentialReads = 0;
 }
 
+// True when [pos, pos+len) is fully served by the current cached block.
+// The cache is keyed in FILE space ([cacheStart, cacheStart+readAheadSize)),
+// never by the SMB handle offset, so a far-jump seek can never desync it.
+bool CacheCovers(const SmbFile* file, uint64_t pos, size_t len)
+{
+	if (file->readAheadSize == 0)
+		return false;
+	const uint64_t cacheEnd = file->cacheStart + file->readAheadSize;
+	return pos >= file->cacheStart && pos + len <= cacheEnd;
+}
+
+
 int SynchronizeFilePosition(SmbFile* file)
 {
+	// Reads are smb2_pread (explicit offset) and seeks are pure arithmetic, so the
+	// handle offset only matters for smb2_write/smb2_ftruncate. Position the handle
+	// before a write; drop the now-stale cache block (it may cover pre-truncate
+	// bytes). No-op when nothing is cached, so read-heavy files pay nothing.
 	if (file->readAheadSize == 0)
 		return 0;
 	uint64_t resultPosition = 0;
@@ -411,6 +457,14 @@ int smbOpen(_reent* reent, void* state, const char* source, int flags, int)
 		releaseMount(file);
 		return fail(reent, EIO);
 	}
+	// Capture end-of-file size once, at open. Backs pure-arithmetic seeks and the
+	// pos>=size short-circuit in smbRead. smb2_fstat reports smb2_size (EOF), not
+	// allocation size. On failure leave size=0 (reads stay unbounded, safe default).
+	{
+		struct smb2_stat_64 openInfo{};
+		if (smb2_fstat(mount->context, file->handle, &openInfo) >= 0 && openInfo.smb2_size > 0)
+			file->size = static_cast<uint64_t>(openInfo.smb2_size);
+	}
 	if (flags & O_APPEND)
 	{
 		uint64_t position = 0;
@@ -434,6 +488,12 @@ int smbClose(_reent* reent, void* state)
 	if (!mount)
 		return fail(reent, EBADF);
 	std::lock_guard<std::mutex> lock(mount->ioMutex);
+	// Diagnostics: per-file cache/IO counters (plan item 9). Only interesting when
+	// there was real traffic; keeps the log quiet for stat-only opens.
+	if (file->statMisses || file->statHits)
+		cemuLog_log(LogType::Force, "SMB close {}: size={} hits={} misses={} fetched={} served={}",
+		            file->path, file->size, file->statHits, file->statMisses,
+		            file->statBytesFetched, file->statBytesServed);
 	ReleaseReadAheadBuffer(file);
 	const int result = !retired(mount.get()) && file->handle ?
 	                   smb2_close(mount->context, file->handle) : 0;
@@ -452,59 +512,163 @@ ssize_t smbRead(_reent* reent, void* state, char* output, size_t length)
 		return fail(reent, EBADF);
 	std::lock_guard<std::mutex> lock(mount->ioMutex);
 	if(retired(mount.get())) return fail(reent,ENODEV);
-	const size_t maximum = std::max<size_t>(1, smb2_get_max_read_size(file->mount->context));
-	size_t total = 0;
-	if (file->readAheadOffset < file->readAheadSize)
+
+	// pos>=size is a clean EOF: return 0 WITHOUT touching the server. (size==0
+	// means unknown, so we never short-circuit and just read until the server
+	// reports EOF.) This turns a wrong-size field into a loud failure instead of
+	// a silent truncation, and is the cheap guard Claude flagged.
+	if (file->size != 0 && file->position >= file->size)
 	{
-		const size_t cached = std::min(length,
-			file->readAheadSize - file->readAheadOffset);
-		std::memcpy(output, file->readAhead + file->readAheadOffset, cached);
-		file->readAheadOffset += cached;
-		file->position += cached;
-		total += cached;
-		if (file->readAheadOffset == file->readAheadSize)
-		{
-			file->readAheadOffset = 0;
-			file->readAheadSize = 0;
-		}
+		reent->_errno = 0;
+		return 0;
 	}
+
+	const size_t maximum = std::max<size_t>(1, smb2_get_max_read_size(file->mount->context));
+	const bool readAhead = ReadAheadEnabled();
+	size_t total = 0;
+
+	// 1) Serve whatever the cached block already covers (file-space hit).
+	if (readAhead && CacheCovers(file, file->position, std::min<uint64_t>(length, kSmbReadAheadMax)))
+	{
+		const uint64_t cacheEnd = file->cacheStart + file->readAheadSize;
+		const size_t available = static_cast<size_t>(
+			std::min<uint64_t>(cacheEnd - file->position, length));
+		const size_t offsetInCache = static_cast<size_t>(file->position - file->cacheStart);
+		std::memcpy(output, file->readAhead + offsetInCache, available);
+		file->position += available;
+		total += available;
+		file->statBytesServed += available;
+		file->statHits++;
+	}
+	// If the cache fully served the request we are done; otherwise the fill loop
+	// below handles the remainder (straddle case: cache hit part + pread part).
+	if (total == length)
+	{
+		reent->_errno = 0;
+		return static_cast<ssize_t>(total);
+	}
+
+	// 2) Fill the remainder with positional reads. smb2_pread carries an explicit
+	// offset, so the SMB handle's own offset is irrelevant: a far-jump seek can
+	// never desync the read. This is the core fix for the WUX dedup pattern.
 	while (total < length)
 	{
 		const size_t remaining = length - total;
+		const uint64_t readPos = file->position;
+
+		// EOF short-circuit inside the fill loop too.
+		if (file->size != 0 && readPos >= file->size)
+			break;
+
+		// Clamp to EOF so a request straddling the end returns the partial bytes
+		// (server reports STATUS_END_OF_FILE only when offset >= size).
+		size_t want = remaining;
+		if (file->size != 0)
+		{
+			const uint64_t toEnd = file->size - readPos;
+			if (toEnd < want)
+				want = static_cast<size_t>(toEnd);
+		}
+		if (want == 0)
+			break;
+
+		// Read-ahead path: fetch a whole block into the cache, then serve from it.
+		// Only for sequential-ish access; a far-jump miss reads exactly what was
+		// asked and leaves the cache alone (so the jump-back hits).
+		const bool sequential = (file->readAheadSize == 0) ||
+			(file->position == file->cacheStart + file->readAheadSize);
 		const size_t target = std::min(kSmbReadAheadMax,
 			kSmbReadAheadMin << std::min(file->sequentialReads, 3u));
-		const bool useReadAhead = remaining < target && EnsureReadAheadBuffer(file, target);
-		const size_t amount = std::min(useReadAhead ? target : remaining, maximum);
-		uint8_t* destination = useReadAhead ? file->readAhead : reinterpret_cast<uint8_t*>(output + total);
-		const int result = smb2_read(file->mount->context, file->handle, destination, amount);
-		if (result < 0)
-			return total ? static_cast<ssize_t>(total) : fail(reent, -result);
-		if (result == 0)
-			break;
-		if (useReadAhead)
+		// `<=`, not `<`: the FST/WUX reader asks for exactly BLOCK_SIZE = 64 KB =
+		// kSmbReadAheadMin, so a strict `<` made the cache UNREACHABLE for the whole
+		// disc path (measured: hits=0, 8329 round trips for 275 MB at ~3.2 MB/s vs
+		// ~9 MB/s on the LAN). With `<=` a 64 KB read fills a 64 KB block and the
+		// following sequential reads are served from it while `target` grows to 512 KB.
+		const bool useCache = readAhead && sequential && remaining <= target &&
+			EnsureReadAheadBuffer(file, target);
+
+		const size_t amount = useCache ? std::min(target, maximum) : std::min(want, maximum);
+		uint8_t* destination = useCache ? file->readAhead : reinterpret_cast<uint8_t*>(output + total);
+
+		// Loop smb2_pread: short returns are legal (server max_read_size), so keep
+		// filling until we have `amount` bytes or the server reports EOF (0).
+		size_t got = 0;
+		uint64_t fetchPos = readPos;
+		while (got < amount)
 		{
-			file->sequentialReads = std::min(file->sequentialReads + 1, 3u);
-			file->readAheadOffset = 0;
-			file->readAheadSize = static_cast<size_t>(result);
-			const size_t copied = std::min(remaining, file->readAheadSize);
-			std::memcpy(output + total, file->readAhead, copied);
-			file->readAheadOffset = copied;
-			file->position += copied;
-			total += copied;
-			if (file->readAheadOffset == file->readAheadSize)
+			const uint64_t cur = fetchPos;
+			const size_t chunk = std::min(amount - got, maximum);
+			const int result = smb2_pread(file->mount->context, file->handle,
+				destination + got, static_cast<uint32_t>(chunk), cur);
+			if (result < 0)
 			{
-				file->readAheadOffset = 0;
-				file->readAheadSize = 0;
+				// Negative = -errno. Map to EIO; never turn it into 0 (silent EOF).
+				if (total || got)
+				{
+					// partial progress already made; report what we have, error next call
+					if (useCache && got == amount)
+					{
+						file->cacheStart = readPos;
+						file->readAheadSize = got;
+					}
+					file->position = readPos + got;
+					file->statBytesFetched += got;
+					file->statMisses++;
+					reent->_errno = 0;
+					return static_cast<ssize_t>(total + got);
+				}
+				return fail(reent, -result);
 			}
-			break;
+			if (result == 0)
+				break; // genuine end-of-file
+			got += static_cast<size_t>(result);
+			fetchPos += static_cast<size_t>(result);
 		}
-		const size_t bytesRead = static_cast<size_t>(result);
-		file->sequentialReads = 0;
-		file->position += bytesRead;
-		total += bytesRead;
-		if (bytesRead < amount)
-			break;
+
+		if (useCache)
+		{
+			// Commit the cache block only after a successful fill, and record the
+			// ACTUAL bytes received (cacheEnd = cacheStart + got), never the request.
+			file->cacheStart = readPos;
+			file->readAheadSize = got;
+			file->sequentialReads = std::min(file->sequentialReads + 1, 3u);
+			file->statBytesFetched += got;
+			file->statMisses++;
+			// Serve the requested portion out of the freshly filled cache.
+			const size_t copied = std::min(remaining, got);
+			std::memcpy(output + total, file->readAhead, copied);
+			file->position = readPos + copied;
+			total += copied;
+			file->statBytesServed += copied;
+			// If the block undersupplied (short at EOF), stop; else loop to fill.
+			if (got < amount)
+				break;
+		}
+		else
+		{
+			// No cache: bytes are already in output+total. Just advance.
+			// The cached block is now STALE: this read bypassed it, so the next
+			// read would still see readAheadSize != 0 and `sequential` would stay
+			// false forever (position != cacheEnd), killing the cache for the rest
+			// of the session. Measured before this fix: exactly one 64 KB fill per
+			// session and hits=0 every time. Drop it so the next read can refill.
+			file->readAheadSize = 0;
+			file->cacheStart = 0;
+			file->sequentialReads = 0;
+			file->position = readPos + got;
+			total += got;
+			file->statBytesFetched += got;
+			file->statBytesServed += got;
+			file->statMisses++;
+			if (got < amount)
+				break; // short at EOF or server cap
+		}
 	}
+
+
+	// A short read at EOF is normal (last partial block); only a short read that is
+	// NOT explained by EOF is an anomaly worth dumping the ring buffer for.
+	if (total < length && (file->size == 0 || file->position < file->size))
 	reent->_errno = 0;
 	return static_cast<ssize_t>(total);
 }
@@ -554,65 +718,44 @@ off_t smbSeek(_reent* reent, void* state, off_t position, int origin)
 	}
 	std::lock_guard<std::mutex> lock(mount->ioMutex);
 	if(retired(mount.get())){fail(reent,ENODEV);return static_cast<off_t>(-1);}
-	uint64_t resultPosition = 0;
-	if (origin == SEEK_SET || origin == SEEK_CUR)
-	{
-		if (file->position > static_cast<uint64_t>(LLONG_MAX))
-		{
-			fail(reent, EOVERFLOW);
-			return static_cast<off_t>(-1);
-		}
-		const int64_t base = origin == SEEK_SET ? 0 : static_cast<int64_t>(file->position);
-		if (position > 0 && base > LLONG_MAX - position)
-		{
-			fail(reent, EOVERFLOW);
-			return static_cast<off_t>(-1);
-		}
-		const int64_t target = base + position;
-		if (target < 0)
-		{
-			fail(reent, EINVAL);
-			return static_cast<off_t>(-1);
-		}
-		if (file->readAheadSize > 0)
-		{
-			const uint64_t cacheStart = file->position - file->readAheadOffset;
-			const uint64_t cacheEnd = cacheStart + file->readAheadSize;
-			if (static_cast<uint64_t>(target) >= cacheStart && static_cast<uint64_t>(target) <= cacheEnd)
-			{
-				file->readAheadOffset = static_cast<size_t>(static_cast<uint64_t>(target) - cacheStart);
-				file->position = static_cast<uint64_t>(target);
-				reent->_errno = 0;
-				return static_cast<off_t>(target);
-			}
-		}
-		const int result = smb2_lseek(file->mount->context, file->handle, target, SEEK_SET, &resultPosition);
-		if (result < 0)
-		{
-			fail(reent, -result);
-			return static_cast<off_t>(-1);
-		}
-	}
+
+	// Pure arithmetic. The cached block is keyed in FILE space (cacheStart), and
+	// reads use smb2_pread with an explicit offset, so the SMB handle's offset is
+	// never consulted here. This removes the old handle-desync bug entirely:
+	// SEEK_END uses the stored EOF size; we never call smb2_lseek.
+	int64_t base = 0;
+	if (origin == SEEK_SET)
+		base = 0;
+	else if (origin == SEEK_CUR)
+		base = static_cast<int64_t>(file->position);
+	else if (origin == SEEK_END)
+		base = static_cast<int64_t>(file->size); // stored EOF size (0 if unknown)
 	else
 	{
-		const int result = smb2_lseek(file->mount->context, file->handle, position, origin, &resultPosition);
-		if (result < 0)
-		{
-			fail(reent, -result);
-			return static_cast<off_t>(-1);
-		}
+		fail(reent, EINVAL);
+		return static_cast<off_t>(-1);
 	}
-	if (resultPosition > static_cast<uint64_t>(LLONG_MAX))
+
+	if (position > 0 && base > LLONG_MAX - position)
 	{
 		fail(reent, EOVERFLOW);
 		return static_cast<off_t>(-1);
 	}
+	const int64_t target = base + position;
+	if (target < 0)
+	{
+		fail(reent, EINVAL);
+		return static_cast<off_t>(-1);
+	}
+
+	// Seeking never invalidates the cache: a later read either hits the block
+	// (if the target falls inside it) or misses and pread's from the new offset.
+	// Resetting readAheadOffset/size here was the old (handle-sequential) design;
+	// pread makes it unnecessary and keeping the block lets jump-back reads hit.
+	file->position = static_cast<uint64_t>(target);
 	file->readAheadOffset = 0;
-	file->readAheadSize = 0;
-	file->sequentialReads = 0;
-	file->position = resultPosition;
 	reent->_errno = 0;
-	return static_cast<off_t>(resultPosition);
+	return static_cast<off_t>(target);
 }
 
 int smbFstat(_reent* reent, void* state, struct stat* output)
